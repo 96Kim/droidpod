@@ -109,12 +109,14 @@ public class SettleLatencyTest {
         onTick = () -> a.service.onAccessibilityEvent(contentEvent());
 
         long t0 = SystemClock.uptimeMillis();
-        JSONObject out = new JSONObject();
-        a.service.finishAction(out, a.service.snapshot(), t0, new JSONObject());
+        JSONObject normalOut = new JSONObject();
+        a.service.finishAction(normalOut, a.service.snapshot(), t0, new JSONObject("{\"settle\":\"normal\"}"));
         long normalElapsed = SystemClock.uptimeMillis() - t0;
-        assertTrue("normal mode returns screen", out.has("screen"));
-        assertTrue("normal mode under churn should exit well below 1.4s (was " + normalElapsed + "ms)",
+        assertTrue("normal mode returns screen", normalOut.has("screen"));
+        assertTrue("normal mode under churn should exit well below its 1.8s budget (was " + normalElapsed + "ms)",
                 normalElapsed < 900);
+        assertTrue("normal mode waits its structural churn window (was " + normalElapsed + "ms)",
+                normalElapsed >= 400);
 
         long t1 = SystemClock.uptimeMillis();
         JSONObject fastOut = new JSONObject();
@@ -125,6 +127,13 @@ public class SettleLatencyTest {
                 fastElapsed < 500);
         assertTrue("fast mode (" + fastElapsed + "ms) should be faster than normal (" + normalElapsed + "ms)",
                 fastElapsed < normalElapsed);
+
+        long td = SystemClock.uptimeMillis();
+        JSONObject defaultOut = new JSONObject();
+        a.service.finishAction(defaultOut, a.service.snapshot(), td, new JSONObject());
+        long defaultElapsed = SystemClock.uptimeMillis() - td;
+        assertTrue("default settle returns screen", defaultOut.has("screen"));
+        assertTrue("default settle is FAST under churn (was " + defaultElapsed + "ms)", defaultElapsed < 500);
 
         long t2 = SystemClock.uptimeMillis();
         JSONObject noneOut = new JSONObject();
@@ -187,10 +196,10 @@ public class SettleLatencyTest {
         a.service.finishAction(out, a.service.snapshot(), startAt, new JSONObject());
         long elapsed = SystemClock.uptimeMillis() - startAt;
         assertTrue("must wait until window finishes sliding in", settled.get());
-        // Default settle is FAST now: it waits until the window lands at 300ms, then returns at the
-        // 300ms FAST budget (NORMAL's 220ms pane quiet window used to extend this past 450ms).
+        // Default settle is FAST now: it waits until the window lands at 300ms, then returns once
+        // the landing is quiet (the FAST quiet window is 160ms, budget 550ms).
         assertTrue("must wait for the sliding window, not the old 450ms NORMAL quiet (was " + elapsed + "ms)",
-                elapsed >= 300 && elapsed < 600);
+                elapsed >= 300 && elapsed < 700);
         assertTrue(out.has("screen"));
     }
 
@@ -215,9 +224,9 @@ public class SettleLatencyTest {
         long fastSettleMs = SystemClock.uptimeMillis() - t1;
         assertEquals(BridgeException.SENT, fastSettle.getString("outcome"));
         assertFalse("explicit settle with return_tree:false still skips tree", fastSettle.has("screen"));
-        // FAST quiet is 100ms -> 50ms.
+        // FAST quiet is 160ms.
         assertTrue("explicit settle:fast waits at least quiet period (was " + fastSettleMs + "ms)",
-                fastSettleMs >= 40);
+                fastSettleMs >= 120);
         assertTrue("explicit settle:fast stays bounded (was " + fastSettleMs + "ms)", fastSettleMs < 500);
     }
 
@@ -706,9 +715,170 @@ public class SettleLatencyTest {
         }
     }
 
+    private static AccessibilityEvent windowStateEvent(String pkg) {
+        AccessibilityEvent ev = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED);
+        ev.setPackageName(pkg);
+        return ev;
+    }
+
+    private static AccessibilityEvent scrolledEvent() {
+        AccessibilityEvent ev = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_SCROLLED);
+        ev.setPackageName(APP);
+        return ev;
+    }
+
+    /**
+     * The default settle (and the explicit "fast" settle) must not return on the
+     * quiet window alone: an app that draws its next screen 80-130ms after the
+     * click must be waited for, as the old 220ms NORMAL quiet window did.
+     */
+    @Test
+    public void defaultSettleClickWaitsForADelayedScreenUpdate() throws Exception {
+        for (String settle : new String[]{"", ",\"settle\":\"fast\""}) {
+            for (String kind : new String[]{"window", "content"}) {
+                for (int delay : new int[]{80, 130}) {
+                    A11y a = new A11y();
+                    Node btn = Node.of(APP, "android.widget.Button", 20, 100, 200, 160).click().text("Continue");
+                    AtomicBoolean updated = new AtomicBoolean(false);
+                    long[] clickedAt = {0};
+                    shadowOf(btn.info).setOnPerformActionListener((action, args) -> {
+                        if (action != AccessibilityNodeInfo.ACTION_CLICK) return false;
+                        clickedAt[0] = SystemClock.uptimeMillis();
+                        onTick = () -> {
+                            if (updated.get() || SystemClock.uptimeMillis() - clickedAt[0] < delay) return;
+                            updated.set(true);
+                            // The slow app draws its next screen late, as a new window or as new content.
+                            a.clear();
+                            if ("window".equals(kind)) {
+                                a.app("Next", Node.of(BROWSER, "android.widget.FrameLayout", 0, 0, 320, 470)
+                                        .add(Node.of(BROWSER, "android.widget.TextView", 20, 100, 300, 160).text("Loaded")));
+                                a.service.onAccessibilityEvent(windowStateEvent(BROWSER));
+                            } else {
+                                a.app("Live", Node.of(APP, "android.widget.FrameLayout", 0, 0, 320, 470)
+                                        .add(Node.of(APP, "android.widget.TextView", 20, 100, 300, 160).text("Loaded")));
+                                a.service.onAccessibilityEvent(contentEvent());
+                            }
+                        };
+                        return true;
+                    });
+                    a.app("Start", Node.of(APP, "android.widget.FrameLayout", 0, 0, 320, 470).add(btn));
+
+                    JSONObject r = a.service.click(new JSONObject("{\"text\":\"Continue\"" + settle + "}"));
+                    String label = (settle.isEmpty() ? "default" : "fast") + " settle, " + kind + ", "
+                            + delay + "ms update";
+                    awaitFlag(updated);
+                    assertTrue(label + ": the app updated", updated.get());
+                    assertEquals(label + ": " + r, "window".equals(kind) ? BROWSER : APP,
+                            r.getJSONObject("screen").getString("package"));
+                    assertEquals(label + ": app_changed: " + r, "window".equals(kind), r.getBoolean("app_changed"));
+                    assertTrue(label + ": updated text: " + r,
+                            r.getJSONObject("screen").optString("tree").contains("Loaded"));
+                }
+            }
+        }
+    }
+
     private static void awaitFlag(AtomicBoolean flag) throws InterruptedException {
         long until = System.currentTimeMillis() + 1500;
         while (!flag.get() && System.currentTimeMillis() < until) Thread.sleep(10);
+    }
+
+    /**
+     * A scroll whose list fills in 80-130ms later must return that list, and
+     * must not take the still-updating list for the end of the content.
+     */
+    @Test
+    public void defaultSettleScrollWaitsForADelayedListUpdate() throws Exception {
+        for (String settle : new String[]{"", ",\"settle\":\"fast\""}) {
+            for (int delay : new int[]{80, 130}) {
+                A11y a = new A11y();
+                Node list = Node.of(APP, "android.widget.RecyclerView", 0, 0, 320, 470).scroll();
+                list.info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
+                list.add(Node.of(APP, "android.widget.TextView", 10, 40, 200, 80).text("Row 1"));
+                AtomicBoolean updated = new AtomicBoolean(false);
+                long[] scrolledAt = {0};
+                shadowOf(list.info).setOnPerformActionListener((action, args) -> {
+                    if (action != AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.getId()) return false;
+                    scrolledAt[0] = SystemClock.uptimeMillis();
+                    onTick = () -> {
+                        if (updated.get() || SystemClock.uptimeMillis() - scrolledAt[0] < delay) return;
+                        updated.set(true);
+                        // The next rows arrive late and the list announces the scroll.
+                        Node next = Node.of(APP, "android.widget.RecyclerView", 0, 0, 320, 470).scroll();
+                        next.info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
+                        next.add(Node.of(APP, "android.widget.TextView", 10, 40, 200, 80).text("Row 2"));
+                        a.clear();
+                        a.app("Live", Node.of(APP, "android.widget.FrameLayout", 0, 0, 320, 470).add(next));
+                        a.service.onAccessibilityEvent(scrolledEvent());
+                    };
+                    return true;
+                });
+                a.app("Live", Node.of(APP, "android.widget.FrameLayout", 0, 0, 320, 470).add(list));
+
+                JSONObject r = a.service.scroll(
+                        new JSONObject("{\"direction\":\"down\"" + settle + "}"),
+                        SystemClock.uptimeMillis() + 10_000);
+                String label = (settle.isEmpty() ? "default" : "fast") + " settle, " + delay + "ms update";
+                // A call that came back early must not hide the update it never waited for.
+                awaitFlag(updated);
+                assertTrue(label + ": the list updated", updated.get());
+                assertFalse(label + ": reached_end while the list was still updating: " + r,
+                        r.optBoolean("reached_end", false));
+                assertTrue(label + ": updated row: " + r,
+                        r.getJSONObject("screen").optString("tree").contains("Row 2"));
+            }
+        }
+    }
+
+    /**
+     * A field that takes focus 220-270ms after ACTION_FOCUS must be waited for:
+     * the click fallback is only for a field that really refused focus.
+     */
+    @Test
+    public void typeWaitsForFocusThatArrivesLateBeforeClickingTheField() throws Exception {
+        for (int delay : new int[]{220, 270}) {
+            A11y a = new A11y();
+            Node field = Node.of(APP, "android.widget.EditText", 0, 0, 320, 100).edit().text("old");
+            AtomicInteger clicks = new AtomicInteger();
+            AtomicBoolean focused = new AtomicBoolean(false);
+            long[] focusAskedAt = {0};
+            shadowOf(field.info).setOnPerformActionListener((action, args) -> {
+                if (action == AccessibilityNodeInfo.ACTION_FOCUS) {
+                    focusAskedAt[0] = SystemClock.uptimeMillis();
+                    onTick = () -> {
+                        if (focused.get() || SystemClock.uptimeMillis() - focusAskedAt[0] < delay) return;
+                        focused.set(true);
+                        field.info.setFocused(true);
+                    };
+                    return true;
+                }
+                if (action == AccessibilityNodeInfo.ACTION_CLICK) {
+                    clicks.incrementAndGet();
+                    field.info.setFocused(true);
+                    return true;
+                }
+                if (action == AccessibilityNodeInfo.ACTION_SET_TEXT) {
+                    field.info.setText(args.getCharSequence(
+                            AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE));
+                    return true;
+                }
+                return false;
+            });
+            a.app("Editor", field);
+            PhoneAccessibilityService.instance = a.service;
+            String tree = a.service.captureScreen(new JSONObject()).getString("tree");
+            int nodeId = Integer.parseInt(tree.substring(1, tree.indexOf(']')).trim());
+
+            JSONObject r = a.service.typeText(
+                    new JSONObject().put("node_id", nodeId).put("text", "hello").put("return_tree", false),
+                    SystemClock.uptimeMillis() + 5000);
+            String label = "focus after " + delay + "ms";
+            awaitFlag(focused);
+            assertTrue(label + ": focus arrived", focused.get());
+            assertEquals(label + ": extra ACTION_CLICK before focus arrived: " + r, 0, clicks.get());
+            assertEquals(label + ": " + r, "sent", r.optString("outcome"));
+            assertEquals(label + ": " + r, "hello", r.optString("value"));
+        }
     }
 
     @Test

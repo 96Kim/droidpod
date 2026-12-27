@@ -68,22 +68,27 @@ public class PhoneAccessibilityService extends AccessibilityService {
     /** Package of the last window-state event. Only a fallback; see {@link #foregroundPackage}. */
     public static volatile String lastPackage = "";
 
-    private static final int SETTLE_QUIET_MS = 90;
-    private static final int SETTLE_CHURN_MS = 180;
-    private static final int SETTLE_MAX_MS = 550;
-    private static final int FAST_SETTLE_QUIET_MS = 50;
-    private static final int FAST_SETTLE_CHURN_MS = 100;
-    private static final int FAST_SETTLE_MAX_MS = 300;
-    private static final int SCROLL_SETTLE_QUIET_MS = 70;
-    private static final int SCROLL_SETTLE_CHURN_MS = 150;
-    private static final int SCROLL_SETTLE_MAX_MS = 350;
-    private static final int FAST_SCROLL_SETTLE_QUIET_MS = 40;
-    private static final int FAST_SCROLL_SETTLE_CHURN_MS = 90;
-    private static final int FAST_SCROLL_SETTLE_MAX_MS = 220;
-    private static final int MIN_LOOP_SETTLE_QUIET_MS = 35;
-    private static final int MIN_LOOP_SETTLE_CHURN_MS = 70;
-    private static final int MIN_LOOP_SETTLE_MAX_MS = 150;
-    private static final int LAYOUT_POLL_MS = 50;
+    // The quiet window must outlast the app's own draw time: a screen that
+    // paints 80-130ms after the input is common on a loaded phone, and the old
+    // 50ms FAST quiet returned the previous screen (and made scroll call a
+    // still-updating list reached_end). FAST keeps the shorter churn and total
+    // budgets; NORMAL keeps the original, longer windows.
+    private static final int SETTLE_QUIET_MS = 220;
+    private static final int SETTLE_CHURN_MS = 450;
+    private static final int SETTLE_MAX_MS = 1800;
+    private static final int FAST_SETTLE_QUIET_MS = 160;
+    private static final int FAST_SETTLE_CHURN_MS = 260;
+    private static final int FAST_SETTLE_MAX_MS = 550;
+    private static final int SCROLL_SETTLE_QUIET_MS = 150;
+    private static final int SCROLL_SETTLE_CHURN_MS = 320;
+    private static final int SCROLL_SETTLE_MAX_MS = 700;
+    private static final int FAST_SCROLL_SETTLE_QUIET_MS = 150;
+    private static final int FAST_SCROLL_SETTLE_CHURN_MS = 260;
+    private static final int FAST_SCROLL_SETTLE_MAX_MS = 550;
+    private static final int MIN_LOOP_SETTLE_QUIET_MS = 60;
+    private static final int MIN_LOOP_SETTLE_CHURN_MS = 120;
+    private static final int MIN_LOOP_SETTLE_MAX_MS = 250;
+    private static final int LAYOUT_POLL_MS = 90;
     private static final int LAYOUT_SAMPLE_NODES = 80;
     /** Total child inspections per layout sample (visible + invisible), bounding huge WebView/GeckoView trees. */
     private static final int LAYOUT_MAX_INSPECT = 320;
@@ -4335,10 +4340,12 @@ public class PhoneAccessibilityService extends AccessibilityService {
         if (!target.isFocused()) {
             InputPauseGuard.beforeInput(this);
             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-            if (!waitFocused(target, 150)) {
+            // Focus can land a few frames late; clicking before it does sends a
+            // second, unasked-for click to the field.
+            if (!waitFocused(target, 300)) {
                 InputPauseGuard.beforeInput(this);
                 target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                waitFocused(target, 180);
+                waitFocused(target, 400);
             }
         }
 
