@@ -2,6 +2,7 @@ package me.hyunseob.droidpod;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
 
 import android.app.KeyguardManager;
@@ -9,11 +10,21 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -415,6 +426,162 @@ public class BridgeDispatchTest {
             log.text("  answers: " + a.status + " " + Bridge.stable(new String(a.body, StandardCharsets.UTF_8)));
         } catch (LocalLink.LinkException e) {
             log.text("  refused: " + e.getMessage() + (e.sent ? " (the request was sent)" : " (nothing was sent)"));
+        }
+    }
+
+    /**
+     * A loopback caller that keeps one TCP connection open and sends sealed
+     * LocalLink requests over it, the way tsfunnel reuses a keep-alive edge.
+     */
+    private static final class KeepAliveLink implements AutoCloseable {
+        private final Socket sock;
+        private final InputStream in;
+        private final OutputStream out;
+        private final LocalLink link;
+        private String peer;
+
+        KeepAliveLink(int port, String secret) throws Exception {
+            sock = new Socket(InetAddress.getByName("127.0.0.1"), port);
+            sock.setSoTimeout(5000);
+            sock.setTcpNoDelay(true);
+            in = new BufferedInputStream(sock.getInputStream());
+            out = sock.getOutputStream();
+            link = new LocalLink(secret);
+            String nonce = LocalLink.randomHex(16);
+            Map<String, String> h = new HashMap<>();
+            h.put("X-Link-Nonce", nonce);
+            Response r = send(LocalLink.HELLO_PATH, h, new byte[0]);
+            assertEquals("hello over the kept-alive connection", 200, r.httpStatus);
+            peer = new String(link.open("v1|hello|" + nonce, r.body), StandardCharsets.UTF_8);
+        }
+
+        /** One sealed RPC on this same TCP connection; the decoded JSON the app answered. */
+        JSONObject rpc(String json) throws Exception {
+            String id = LocalLink.randomHex(16);
+            String ts = String.valueOf(System.currentTimeMillis());
+            byte[] sealed = link.seal(LocalLink.requestAad(peer, id, ts, "POST", "/rpc"),
+                    json.getBytes(StandardCharsets.UTF_8));
+            Map<String, String> h = new HashMap<>();
+            h.put("X-Link-Id", id);
+            h.put("X-Link-Ts", ts);
+            h.put("X-Link-Method", "POST");
+            Response r = send("/rpc", h, sealed);
+            assertEquals("sealed answer", 200, r.httpStatus);
+            assertEquals("reused connection stays open", "keep-alive", r.connection);
+            int status = Integer.parseInt(r.linkStatus);
+            return new JSONObject(new String(link.open(LocalLink.answerAad(peer, id, status), r.body),
+                    StandardCharsets.UTF_8));
+        }
+
+        private static final class Response {
+            int httpStatus;
+            String connection;
+            String linkStatus;
+            byte[] body;
+        }
+
+        private Response send(String path, Map<String, String> headers, byte[] sealed) throws Exception {
+            StringBuilder sb = new StringBuilder();
+            sb.append("POST ").append(path).append(" HTTP/1.1\r\n");
+            sb.append("Host: 127.0.0.1\r\n");
+            for (Map.Entry<String, String> e : headers.entrySet()) {
+                sb.append(e.getKey()).append(": ").append(e.getValue()).append("\r\n");
+            }
+            sb.append("Content-Type: application/octet-stream\r\n");
+            sb.append("Content-Length: ").append(sealed.length).append("\r\n");
+            sb.append("Connection: keep-alive\r\n\r\n");
+            out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
+            out.write(sealed);
+            out.flush();
+            ByteArrayOutputStream head = new ByteArrayOutputStream();
+            int state = 0;
+            while (true) {
+                int b = in.read();
+                if (b == -1) throw new EOFException("connection closed before the answer");
+                head.write(b);
+                if (state == 0 && b == '\r') state = 1;
+                else if (state == 1 && b == '\n') state = 2;
+                else if (state == 2 && b == '\r') state = 3;
+                else if (state == 3 && b == '\n') break;
+                else state = b == '\r' ? 1 : 0;
+            }
+            String[] lines = head.toString("US-ASCII").split("\r\n");
+            Response r = new Response();
+            r.httpStatus = Integer.parseInt(lines[0].split(" ")[1]);
+            int len = 0;
+            for (int i = 1; i < lines.length; i++) {
+                int idx = lines[i].indexOf(':');
+                if (idx <= 0) continue;
+                String k = lines[i].substring(0, idx).trim().toLowerCase(Locale.ROOT);
+                String v = lines[i].substring(idx + 1).trim();
+                if ("content-length".equals(k)) len = Integer.parseInt(v);
+                if ("connection".equals(k)) r.connection = v;
+                if ("x-link-status".equals(k)) r.linkStatus = v;
+            }
+            r.body = new byte[len];
+            int off = 0;
+            while (off < len) {
+                int n = in.read(r.body, off, len - off);
+                if (n == -1) throw new EOFException("answer cut short");
+                off += n;
+            }
+            return r;
+        }
+
+        @Override public void close() throws IOException {
+            sock.close();
+        }
+    }
+
+    /**
+     * A pause guard captured when the socket was accepted must not stick to the
+     * connection: a request that arrives after pause and resume on a reused
+     * keep-alive connection is a fresh request and is allowed, while a request
+     * that arrives during the pause is still refused.
+     */
+    @Test
+    public void keepAliveConnectionReadsPauseStateAgainForEachRequest() throws Exception {
+        Bridge b = new Bridge(new Transcript());
+        AtomicInteger accepted = new AtomicInteger();
+        try (ServerSocket server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))) {
+            Thread accept = new Thread(() -> {
+                while (!server.isClosed()) {
+                    try {
+                        Socket sock = server.accept();
+                        accepted.incrementAndGet();
+                        // The same wrapper the RPC accept loop puts around each connection.
+                        Runnable serve = InputPauseGuard.atArrival(b.service,
+                                () -> ReflectionHelpers.callInstanceMethod(b.service, "handleLocalHttp",
+                                        ClassParameter.from(Socket.class, sock)));
+                        Thread one = new Thread(serve);
+                        one.setDaemon(true);
+                        one.start();
+                    } catch (Exception e) {
+                        // Closed.
+                    }
+                }
+            });
+            accept.setDaemon(true);
+            accept.start();
+            try (KeepAliveLink caller = new KeepAliveLink(server.getLocalPort(), TestApp.linkSecret())) {
+                JSONObject first = caller.rpc("{\"action\":\"status\"}");
+                assertTrue(first.toString(), first.getBoolean("ok"));
+                assertNotEquals("a new connection is not paused", "paused",
+                        first.getJSONObject("result").optString("error_code"));
+
+                InputPauseGuard.setPaused(b.service, true);
+                JSONObject whilePaused = caller.rpc("{\"action\":\"status\"}");
+                assertTrue(whilePaused.toString(), whilePaused.getBoolean("ok"));
+                assertEquals("a request on the reused connection is refused while paused", "paused",
+                        whilePaused.getJSONObject("result").optString("error_code"));
+
+                InputPauseGuard.setPaused(b.service, false);
+                JSONObject afterResume = caller.rpc("{\"action\":\"status\"}");
+                assertTrue(afterResume.toString(), afterResume.getBoolean("ok"));
+                assertNotEquals("a fresh request after resume on the reused connection must be allowed",
+                        "paused", afterResume.getJSONObject("result").optString("error_code"));
+                assertEquals("all three requests used the one kept-alive connection", 1, accepted.get());
+            }
         }
     }
 }

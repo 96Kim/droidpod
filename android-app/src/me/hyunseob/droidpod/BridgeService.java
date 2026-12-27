@@ -502,6 +502,10 @@ public class BridgeService extends Service {
                     resp.put("error", e.getMessage() != null ? e.getMessage() : e.toString());
                 }
                 return new LocalLink.Answer(200, resp.toString().getBytes(StandardCharsets.UTF_8));
+            }, () -> {
+                // A kept-alive connection outlives the pause state it was accepted in:
+                // read the pause epoch again for every request, as a fresh connection did.
+                InputPauseGuard.begin(this);
             });
         } catch (java.net.SocketTimeoutException idle) {
             // An idle keep-alive connection reached its timeout: a normal end.

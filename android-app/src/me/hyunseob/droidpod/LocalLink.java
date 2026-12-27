@@ -139,6 +139,16 @@ final class LocalLink {
         Answer handle(String method, String path, byte[] body) throws Exception;
     }
 
+    /**
+     * Told as each request on the connection begins to arrive, before its
+     * header and body are read. A kept-alive connection carries requests from
+     * different moments, so state that belongs to the arrival of a request
+     * (such as the pause state) is captured here, not once per connection.
+     */
+    interface RequestArrival {
+        void begin();
+    }
+
     /** The peer could not be reached, did not prove itself, or sent something unreadable. */
     static final class LinkException extends IOException {
         /** False when the payload never left this process. */
@@ -252,6 +262,14 @@ final class LocalLink {
      * Connection: close, closes its end, or the idle socket times out.
      */
     void serve(Socket sock, Handler handler) throws IOException {
+        serve(sock, handler, null);
+    }
+
+    /**
+     * The same, calling onRequestArrival as each request on the connection
+     * starts to arrive (before its header is read).
+     */
+    void serve(Socket sock, Handler handler, RequestArrival onRequestArrival) throws IOException {
         try (Socket s = sock) {
             s.setTcpNoDelay(true);
             s.setSoTimeout(30_000);
@@ -259,7 +277,7 @@ final class LocalLink {
             OutputStream out = s.getOutputStream();
 
             while (true) {
-                String headerBlock = readHeaderBlock(in);
+                String headerBlock = readHeaderBlock(in, onRequestArrival);
                 if (headerBlock == null || headerBlock.isEmpty()) return;
                 String[] lines = headerBlock.split("\r\n");
                 String[] requestLine = lines[0].split(" ");
@@ -374,11 +392,16 @@ final class LocalLink {
         }
     }
 
-    private static String readHeaderBlock(InputStream in) throws IOException {
+    private static String readHeaderBlock(InputStream in, RequestArrival onRequestArrival) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
         int state = 0;
         int b;
+        boolean arrived = false;
         while ((b = in.read()) != -1) {
+            if (!arrived) {
+                arrived = true;
+                if (onRequestArrival != null) onRequestArrival.begin();
+            }
             buf.write(b);
             if (state == 0 && b == '\r') state = 1;
             else if (state == 1 && b == '\n') state = 2;
