@@ -502,10 +502,22 @@ public class BridgeService extends Service {
                     resp.put("error", e.getMessage() != null ? e.getMessage() : e.toString());
                 }
                 return new LocalLink.Answer(200, resp.toString().getBytes(StandardCharsets.UTF_8));
-            }, () -> {
-                // A kept-alive connection outlives the pause state it was accepted in:
-                // read the pause epoch again for every request, as a fresh connection did.
-                InputPauseGuard.begin(this);
+            }, new LocalLink.RequestArrival() {
+                private boolean first = true;
+
+                @Override
+                public void begin() {
+                    // The first request keeps the guard captured when the socket was
+                    // accepted (InputPauseGuard.atArrival): it may already have been
+                    // queued before a pause that ended before this worker read it.
+                    // A later request on a kept-alive connection arrived after the
+                    // previous answer, so it reads the pause state again.
+                    if (first) {
+                        first = false;
+                        return;
+                    }
+                    InputPauseGuard.begin(BridgeService.this);
+                }
             });
         } catch (java.net.SocketTimeoutException idle) {
             // An idle keep-alive connection reached its timeout: a normal end.

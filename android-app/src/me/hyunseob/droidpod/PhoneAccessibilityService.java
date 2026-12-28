@@ -129,8 +129,6 @@ public class PhoneAccessibilityService extends AccessibilityService {
     private volatile long lastStructuralEventAt;
     /** Wakes settleLayout() early when an accessibility event arrives. */
     private final Object settleLock = new Object();
-    private volatile long lastCacheClearAt;
-    private volatile long lastCacheClearEventAt;
     // The accessibility thread is the only writer. A window can change
     // and come back between two viewer taps, even with the same package.
     private volatile long ownerLayout;
@@ -790,21 +788,13 @@ public class PhoneAccessibilityService extends AccessibilityService {
     private void refreshCache() {
         // Without this the client-side node cache can still answer with the
         // pre-action state right after an input.
-        if (Build.VERSION.SDK_INT < 33) return;
-        long nowMs = now();
-        long latestEvt = Math.max(lastUiEventAt, lastStructuralEventAt);
-        // No new UI event and just cleared: keep the OS node cache instead of
-        // making every layout sample throw away Binder results.
-        if (latestEvt <= lastCacheClearEventAt && (nowMs - lastCacheClearAt) < 120L) {
-            return;
-        }
-        Diagnostics.RpcTrace trace = Diagnostics.currentRpc();
-        if (trace != null) trace.clearCacheCalls++;
-        try {
-            clearCache();
-            lastCacheClearAt = nowMs;
-            lastCacheClearEventAt = latestEvt;
-        } catch (Throwable ignored) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            Diagnostics.RpcTrace trace = Diagnostics.currentRpc();
+            if (trace != null) trace.clearCacheCalls++;
+            try {
+                clearCache();
+            } catch (Throwable ignored) {
+            }
         }
     }
 

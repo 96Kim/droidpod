@@ -703,6 +703,33 @@ public class SettleLatencyTest {
         while (!flag.get() && System.currentTimeMillis() < until) Thread.sleep(10);
     }
 
+    /**
+     * A silent phone.wait polls every 80 ms. Every check must clear the node cache,
+     * as on main: a reuse window that spans the short wait would clear once and could
+     * hand back cached nodes, hiding a silent update on the screen.
+     */
+    @Test
+    public void silentWaitClearsNodeCacheOnEveryPoll() throws Exception {
+        for (int run = 0; run < 3; run++) {
+            A11y a = new A11y();
+            a.app("Live", buttonScreen("Ready", 100));
+
+            Diagnostics.RpcTrace trace = Diagnostics.beginRpc("wait", 15_000);
+            JSONObject r;
+            try {
+                r = a.service.waitFor(new JSONObject(
+                        "{\"text\":\"Never\",\"timeout_ms\":95,\"return_tree\":false}"),
+                        SystemClock.uptimeMillis() + 15_000);
+            } finally {
+                trace.finish(TestApp.app());
+            }
+            String label = "run " + run + ": " + r;
+            assertFalse(label, r.getBoolean("matched"));
+            assertTrue(label + " — a 95 ms silent wait must clear the node cache on more than the first check (clears "
+                    + trace.clearCacheCalls + ", root calls " + trace.rootCalls + ")", trace.clearCacheCalls >= 2);
+        }
+    }
+
     @Test
     public void slowActionInFastModeStillGetsPostActionLayoutConfirmation() throws Exception {
         A11y a = new A11y();
