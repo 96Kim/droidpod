@@ -972,10 +972,11 @@ public class PhoneAccessibilityService extends AccessibilityService {
                 }
 
                 long sleepMs;
+                boolean layoutWait;
                 if (allQuiet || churnSettled) {
                     long sinceSample = prevSampleAt == Long.MIN_VALUE ? 0 : Math.max(0, after - prevSampleAt);
                     sleepMs = Math.max(15, pollMs - sinceSample);
-                    sleptForLayout = true;
+                    layoutWait = true;
                 } else {
                     long untilQuiet = quietMs - quietFor;
                     long untilChurn = Math.max(quietMs - structuralQuietFor, churnSettleMs - (after - actionAt));
@@ -985,10 +986,16 @@ public class PhoneAccessibilityService extends AccessibilityService {
                             : Long.MAX_VALUE;
                     long nextGoal = untilSampleStart > 0 ? Math.min(nextEventGoal, untilSampleStart) : nextEventGoal;
                     sleepMs = Math.min(45, Math.max(15, nextGoal));
+                    layoutWait = false;
                 }
                 sleepMs = Math.min(sleepMs, Math.max(1, end - after));
                 refreshed = false;
+                long waitStart = now();
                 awaitUi(sleepMs);
+                // An accessibility event wakes awaitUi() early; only a wait that ran
+                // its full interval earns a spaced sample, so a text-only wake cannot
+                // count two back-to-back samples as one poll interval apart.
+                sleptForLayout = layoutWait && (now() - waitStart) >= sleepMs;
             }
         } finally {
             Diagnostics.RpcTrace trace = Diagnostics.currentRpc();
